@@ -369,6 +369,24 @@ private:
     UInt32              _packetByteCount {0};
 
     IOCommandGate*      _cmdGate {nullptr};
+    IOTimerEventSource* _scrollTimer {nullptr};
+
+    int scrollAccumX {0};
+    int scrollAccumY {0};
+    int scrollPrevX {0};
+    int scrollPrevY {0};
+    bool scrollPrevValid {false};
+    bool scrollActive {false};
+    int scrollCandidateCount {0};
+    int scrollVelX {0};
+    int scrollVelY {0};
+    int momentumVelX {0};
+    int momentumVelY {0};
+    int momentumAccumX {0};
+    int momentumAccumY {0};
+    int momentumTicks {0};
+    uint64_t lastTwoFingerNs {0};
+    bool suppressScrollTap {false};
 
     VoodooInputEvent inputEvent {};
 
@@ -392,8 +410,8 @@ private:
     alps_virtual_finger_state virtualFingerStates[MAX_TOUCHES] {};
 
     int clampedFingerCount {0};
-    int lastFingerCount;
-    bool reportVoodooInput;
+    int lastFingerCount {0};
+    bool reportVoodooInput {false};
 
     int minXOverride {-1}, minYOverride {-1}, maxXOverride {-1}, maxYOverride {-1};
 
@@ -439,6 +457,9 @@ private:
 
     void injectVersionDependentProperties(OSDictionary* dict);
     bool resetMouse();
+    void onScrollTimer();
+    void stopScrollMomentum();
+    void sendDirectScroll(int h, int v);
     bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
     void handleClose(IOService *forClient, IOOptionBits options) override;
     bool handleIsOpen(const IOService *forClient) const override;

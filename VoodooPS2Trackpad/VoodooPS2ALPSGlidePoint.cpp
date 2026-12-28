@@ -164,6 +164,15 @@ static const struct alps_model_info alps_model_data[] = {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
+static const int kRushmoreScrollDiv = 2;
+// Raw position units of deadband before two-finger scrolling emits a line.
+// Small opposing deltas from a resting hand cancel inside this band instead
+// of producing constant up/down jitter.
+static const int kRushmoreScrollDeadzone = 6;
+// Ignore brief single-finger reports for this long after the last two-finger
+// packet so a finger-count glitch or staggered lift cannot become a tap click.
+static const uint64_t kRushmoreTapSuppressNs = 120000000ULL;
+
 // =============================================================================
 // ApplePS2ALPSGlidePoint Class Implementation  ////////////////////////////////
 // =============================================================================
@@ -360,6 +369,18 @@ bool ApplePS2ALPSGlidePoint::start( IOService * provider ) {
 
     pWorkLoop->addEventSource(_cmdGate);
 
+    _scrollTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &ApplePS2ALPSGlidePoint::onScrollTimer));
+    if (!_scrollTimer || pWorkLoop->addEventSource(_scrollTimer) != kIOReturnSuccess)
+    {
+        pWorkLoop->removeEventSource(_cmdGate);
+        _cmdGate->release();
+        _cmdGate = nullptr;
+        OSSafeReleaseNULL(_scrollTimer);
+        _device->release();
+        _device = nullptr;
+        return false;
+    }
+
     //
     // Lock the controller during initialization
     //
@@ -437,6 +458,13 @@ void ApplePS2ALPSGlidePoint::stop(IOService *provider) {
     IOWorkLoop* pWorkLoop = getWorkLoop();
     if (pWorkLoop)
     {
+        if (_scrollTimer)
+        {
+            _scrollTimer->cancelTimeout();
+            pWorkLoop->removeEventSource(_scrollTimer);
+            _scrollTimer->release();
+            _scrollTimer = nullptr;
+        }
         if (_cmdGate)
         {
             pWorkLoop->removeEventSource(_cmdGate);
@@ -481,6 +509,14 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
     // any BLOCKING commands to our device in this context.
     //
 
+    // Defensive guard: a completed or dropped packet must always be followed
+    // by a fresh packet starting at byte 0. Without this, a delayed packetReady
+    // can leave _packetByteCount at pktsize and the next bytes overwrite memory
+    // past the ring buffer slot (and even its head/tail metadata).
+    if (_packetByteCount >= priv.pktsize) {
+        _packetByteCount = 0;
+    }
+
     UInt8 *packet = _ringBuffer.head();
 
     /* Save first packet */
@@ -504,6 +540,8 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
             DEBUG_LOG("%s: Dealing with bare PS/2 packet\n", getName());
             //dispatchRelativePointerEventWithPacket(packet, kPacketLengthSmall); //Dr Hurt: allow this?
             priv.PSMOUSE_BAD_DATA = true;
+            memset(packet, 0, priv.pktsize);
+            _packetByteCount = 0;
             _ringBuffer.advanceHead(priv.pktsize);
             return kPS2IR_packetReady;
         }
@@ -515,6 +553,8 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
     if ((priv.flags & ALPS_PS2_INTERLEAVED) &&
         _packetByteCount >= 4 && (packet[3] & 0x0f) == 0x0f) {
         priv.PSMOUSE_BAD_DATA = true;
+        memset(packet, 0, priv.pktsize);
+        _packetByteCount = 0;
         _ringBuffer.advanceHead(priv.pktsize);
         return kPS2IR_packetReady;
     }
@@ -522,6 +562,8 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
     /* alps_is_valid_first_byte */
     if ((packet[0] & priv.mask0) != priv.byte0) {
         priv.PSMOUSE_BAD_DATA = true;
+        memset(packet, 0, priv.pktsize);
+        _packetByteCount = 0;
         _ringBuffer.advanceHead(priv.pktsize);
         return kPS2IR_packetReady;
     }
@@ -531,6 +573,8 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
         _packetByteCount >= 2 && _packetByteCount <= priv.pktsize &&
         (packet[_packetByteCount - 1] & 0x80)) {
         priv.PSMOUSE_BAD_DATA = true;
+        memset(packet, 0, priv.pktsize);
+        _packetByteCount = 0;
         _ringBuffer.advanceHead(priv.pktsize);
         return kPS2IR_packetReady;
     }
@@ -541,6 +585,8 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
          ((_packetByteCount == 4) && ((packet[3] & 0x48) != 0x48)) ||
          ((_packetByteCount == 6) && ((packet[5] & 0x40) != 0x0)))) {
         priv.PSMOUSE_BAD_DATA = true;
+        memset(packet, 0, priv.pktsize);
+        _packetByteCount = 0;
         _ringBuffer.advanceHead(priv.pktsize);
         return kPS2IR_packetReady;
     }
@@ -550,6 +596,8 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
         ((_packetByteCount == 4 && ((packet[3] & 0x08) != 0x08)) ||
          (_packetByteCount == 6 && ((packet[5] & 0x10) != 0x0)))) {
         priv.PSMOUSE_BAD_DATA = true;
+        memset(packet, 0, priv.pktsize);
+        _packetByteCount = 0;
         _ringBuffer.advanceHead(priv.pktsize);
         return kPS2IR_packetReady;
     }
@@ -557,6 +605,7 @@ PS2InterruptResult ApplePS2ALPSGlidePoint::interruptOccurred(UInt8 data) {
     packet[_packetByteCount++] = data;
     if (_packetByteCount == priv.pktsize)
     {
+        _packetByteCount = 0;
         _ringBuffer.advanceHead(priv.pktsize);
         return kPS2IR_packetReady;
     }
@@ -567,14 +616,16 @@ void ApplePS2ALPSGlidePoint::packetReady() {
     // empty the ring buffer, dispatching each packet...
     while (_ringBuffer.count() >= priv.pktsize) {
         UInt8 *packet = _ringBuffer.tail();
-        if (priv.PSMOUSE_BAD_DATA == false) {
+        // Invalid slots are zero-filled by interruptOccurred(), so validate
+        // every queued packet individually. PSMOUSE_BAD_DATA alone is racy:
+        // a following interrupt can clear it before the workloop drains.
+        if ((packet[0] & priv.mask0) == priv.byte0) {
             if (!ignoreall)
                 (this->*process_packet)(packet);
         } else {
             IOLog("%s: an invalid or bare packet has been dropped...\n", getName());
             /* Might need to perform a full HW reset here if we keep receiving bad packets (consecutively) */
         }
-        _packetByteCount = 0;
         _ringBuffer.advanceTail(priv.pktsize);
     }
 }
@@ -1116,7 +1167,131 @@ void ApplePS2ALPSGlidePoint::alps_process_touchpad_packet_v3_v5(UInt8 *packet) {
     // if (last_fingers == 2 && fingers == 1 && scrolldebounce)
     //     fingers = 2;
 
-    prepareVoodooInput(f, fingers);
+    if (priv.proto_version == ALPS_PROTO_V3_RUSHMORE && fingers == 2) {
+        uint64_t nowAbs, nowNs;
+        clock_get_uptime(&nowAbs);
+        absolutetime_to_nanoseconds(nowAbs, &nowNs);
+        lastTwoFingerNs = nowNs;
+        suppressScrollTap = true;
+
+        if (!scrollPrevValid) {
+            stopScrollMomentum();
+            scrollPrevX = f.st.x;
+            scrollPrevY = f.st.y;
+            scrollAccumX = 0;
+            scrollAccumY = 0;
+            scrollVelX = 0;
+            scrollVelY = 0;
+            scrollCandidateCount = 0;
+            scrollActive = false;
+            scrollPrevValid = true;
+        } else {
+            int dx = f.st.x - scrollPrevX;
+            int dy = f.st.y - scrollPrevY;
+            scrollPrevX = f.st.x;
+            scrollPrevY = f.st.y;
+
+            if (abs(dx) <= 200 && abs(dy) <= 200) {
+                scrollVelX = (scrollVelX * 3 + dx) / 4;
+                scrollVelY = (scrollVelY * 3 + dy) / 4;
+                scrollAccumX += dx;
+                scrollAccumY += dy;
+            } else {
+                scrollVelX = 0;
+                scrollVelY = 0;
+                scrollAccumX = 0;
+                scrollAccumY = 0;
+            }
+
+            scrollCandidateCount++;
+            if (scrollCandidateCount >= 3)
+                scrollActive = true;
+
+            if (scrollActive) {
+                int h = 0;
+                int v = 0;
+                // Hysteresis: crossing the deadband emits everything past its
+                // midpoint, leaving the remainder inside the band. Slow motion
+                // still accumulates to a scroll line, while stationary tremor
+                // stays inside the band and produces no output.
+                if (scrollAccumX > kRushmoreScrollDeadzone) {
+                    h = (scrollAccumX - kRushmoreScrollDeadzone / 2) / kRushmoreScrollDiv;
+                    scrollAccumX -= h * kRushmoreScrollDiv;
+                } else if (scrollAccumX < -kRushmoreScrollDeadzone) {
+                    h = (scrollAccumX + kRushmoreScrollDeadzone / 2) / kRushmoreScrollDiv;
+                    scrollAccumX -= h * kRushmoreScrollDiv;
+                }
+                if (scrollAccumY > kRushmoreScrollDeadzone) {
+                    v = (scrollAccumY - kRushmoreScrollDeadzone / 2) / kRushmoreScrollDiv;
+                    scrollAccumY -= v * kRushmoreScrollDiv;
+                } else if (scrollAccumY < -kRushmoreScrollDeadzone) {
+                    v = (scrollAccumY + kRushmoreScrollDeadzone / 2) / kRushmoreScrollDiv;
+                    scrollAccumY -= v * kRushmoreScrollDiv;
+                }
+                if (h || v) {
+                    sendDirectScroll(h, v);
+                }
+            }
+        }
+
+        // Leave VoodooInput contacts frozen while scrolling instead of ending
+        // a single-finger contact. Ending it here makes macOS register a tap-
+        // to-click from the short contact before/after the scroll.
+        alps_buttons(f);
+        return;
+    }
+
+    bool releaseScrollVoodooInput = false;
+    if (suppressScrollTap) {
+        uint64_t nowAbs, nowNs;
+        clock_get_uptime(&nowAbs);
+        absolutetime_to_nanoseconds(nowAbs, &nowNs);
+        if (fingers == 1 && (nowNs - lastTwoFingerNs) < kRushmoreTapSuppressNs) {
+            // Swallow a brief one-finger report right after two-finger scroll
+            // (merged contacts or a staggered finger lift), which macOS would
+            // otherwise turn into a tap click.
+            alps_buttons(f);
+            return;
+        }
+        suppressScrollTap = false;
+        releaseScrollVoodooInput = (fingers == 0);
+    }
+
+    if (scrollPrevValid && scrollActive) {
+        if (abs(scrollVelY) >= 4 || abs(scrollVelX) >= 4) {
+            momentumVelX = scrollVelX;
+            momentumVelY = scrollVelY;
+            momentumAccumX = scrollAccumX;
+            momentumAccumY = scrollAccumY;
+            momentumTicks = 0;
+            if (_scrollTimer)
+                _scrollTimer->setTimeoutMS(16);
+        } else {
+            stopScrollMomentum();
+        }
+    } else {
+        stopScrollMomentum();
+    }
+
+    scrollPrevValid = false;
+    scrollActive = false;
+    scrollCandidateCount = 0;
+    scrollAccumX = 0;
+    scrollAccumY = 0;
+    scrollVelX = 0;
+    scrollVelY = 0;
+
+    if (fingers > 0)
+        stopScrollMomentum();
+
+    if (releaseScrollVoodooInput) {
+        // A single-finger contact may have been frozen during scroll; send an
+        // explicit zero-contact report so VoodooInput clears it without a tap.
+        prepareVoodooInput(f, 0);
+        prepareVoodooInput(f, 0);
+    } else {
+        prepareVoodooInput(f, fingers);
+    }
 
     alps_buttons(f);
 }
@@ -3297,6 +3472,52 @@ void ApplePS2ALPSGlidePoint::prepareVoodooInput(struct alps_fields &f, int finge
     }
 }
 
+void ApplePS2ALPSGlidePoint::sendDirectScroll(int h, int v) {
+    if (h > 127) h = 127;
+    else if (h < -127) h = -127;
+    if (v > 127) v = 127;
+    else if (v < -127) v = -127;
+    voodooTrackpoint(kIOMessageVoodooTrackpointScrollWheel, (SInt8)h, (SInt8)v, 0);
+}
+
+void ApplePS2ALPSGlidePoint::stopScrollMomentum() {
+    if (_scrollTimer)
+        _scrollTimer->cancelTimeout();
+    momentumVelX = 0;
+    momentumVelY = 0;
+    momentumAccumX = 0;
+    momentumAccumY = 0;
+    momentumTicks = 0;
+}
+
+void ApplePS2ALPSGlidePoint::onScrollTimer() {
+    if (momentumVelX == 0 && momentumVelY == 0)
+        return;
+
+    momentumAccumX += momentumVelX;
+    momentumAccumY += momentumVelY;
+    int h = momentumAccumX / kRushmoreScrollDiv;
+    int v = momentumAccumY / kRushmoreScrollDiv;
+    momentumAccumX -= h * kRushmoreScrollDiv;
+    momentumAccumY -= v * kRushmoreScrollDiv;
+
+    momentumVelX = (momentumVelX * 92) / 100;
+    momentumVelY = (momentumVelY * 92) / 100;
+
+    if (h || v) {
+        sendDirectScroll(h, v);
+    }
+
+    momentumTicks++;
+    if (momentumTicks >= 120 || (abs(momentumVelX) < 3 && abs(momentumVelY) < 3)) {
+        stopScrollMomentum();
+        return;
+    }
+
+    if (_scrollTimer)
+        _scrollTimer->setTimeoutMS(16);
+}
+
 void ApplePS2ALPSGlidePoint::sendTouchData() {
     AbsoluteTime timestamp;
     clock_get_uptime(&timestamp);
@@ -3308,6 +3529,19 @@ void ApplePS2ALPSGlidePoint::sendTouchData() {
         return;
 
     if (lastFingerCount != clampedFingerCount) {
+        // When going from multiple fingers to fewer without lifting all of them,
+        // VoodooInput's simulator keeps touch_active[] set for removed finger IDs.
+        // A zero-contact report clears that state so a finger re-added later is
+        // reported with kTouchStateStart instead of a stale kTouchStateActive.
+        if (lastFingerCount > clampedFingerCount && clampedFingerCount > 0) {
+            AbsoluteTime resetTimestamp;
+            clock_get_uptime(&resetTimestamp);
+            inputEvent.contact_count = 0;
+            inputEvent.timestamp = resetTimestamp;
+            if (voodooInputInstance) {
+                super::messageClient(kIOMessageVoodooInputMessage, voodooInputInstance, &inputEvent, sizeof(inputEvent));
+            }
+        }
         lastFingerCount = clampedFingerCount;
         return; // Skip while fingers are placed on the touchpad or removed
     }
@@ -3435,6 +3669,18 @@ void ApplePS2ALPSGlidePoint::initTouchPad() {
 
     // clear state of control key cache
     _modifierdown = 0;
+
+    lastFingerCount = 0;
+    clampedFingerCount = 0;
+    reportVoodooInput = false;
+    lastTwoFingerNs = 0;
+    suppressScrollTap = false;
+    scrollPrevValid = false;
+    scrollActive = false;
+    scrollCandidateCount = 0;
+    scrollAccumX = scrollAccumY = 0;
+    scrollVelX = scrollVelY = 0;
+    stopScrollMomentum();
 
     // initialize the touchpad
     deviceSpecificInit();
