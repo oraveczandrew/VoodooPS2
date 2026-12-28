@@ -106,6 +106,11 @@ private:
     IOTimerEventSource*         _sleepEjectTimer;
     UInt32                      _maxsleeppresstime;
 
+    // synthetic release for keys whose break code was lost by the keyboard
+    IOTimerEventSource*         _stuckKeyTimer;
+    uint64_t                    _keyLastMakeNs[KBV_NUM_KEYCODES];
+    uint64_t                    _stuckKeyTimeoutNs;
+
     // ACPI support for keyboard backlight
     IOACPIPlatformDevice *      _provider;
     int *                       _backlightLevels;
@@ -146,6 +151,7 @@ private:
     void loadCustomADBMap(OSDictionary* dict, const char* name);
     void setParamPropertiesGated(OSDictionary* dict);
     void onSleepEjectTimer(void);
+    void onStuckKeyTimer(void);
     
     static OSData** loadMacroData(OSDictionary* dict, const char* name);
     static void freeMacroData(OSData** data);

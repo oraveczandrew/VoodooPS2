@@ -171,6 +171,9 @@ bool ApplePS2Keyboard::init(OSDictionary * dict)
     _numLockOnAtBoot = false;
     _swapcommandoption = false;
     _sleepEjectTimer = 0;
+    _stuckKeyTimer = 0;
+    _stuckKeyTimeoutNs = 1000000000ULL;
+    bzero(_keyLastMakeNs, sizeof(_keyLastMakeNs));
     _cmdGate = 0;
     
     _fkeymode = 0;
@@ -380,6 +383,17 @@ bool ApplePS2Keyboard::start(IOService * provider)
         _device = 0;
         return false;
     }
+    _stuckKeyTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &ApplePS2Keyboard::onStuckKeyTimer));
+    if (!_stuckKeyTimer)
+    {
+        _sleepEjectTimer->release();
+        _sleepEjectTimer = 0;
+        _cmdGate->release();
+        _cmdGate = 0;
+        _device->release();
+        _device = 0;
+        return false;
+    }
     
     // get IOACPIPlatformDevice for Device (PS2K)
     //REVIEW: should really look at the parent chain for IOACPIPlatformDevice instead.
@@ -461,6 +475,7 @@ bool ApplePS2Keyboard::start(IOService * provider)
         setNumLock(true);
 	
     pWorkLoop->addEventSource(_sleepEjectTimer);
+    pWorkLoop->addEventSource(_stuckKeyTimer);
     pWorkLoop->addEventSource(_cmdGate);
     
     // _macroTimer is used in for macro inversion
@@ -895,6 +910,12 @@ void ApplePS2Keyboard::stop(IOService * provider)
             _sleepEjectTimer->release();
             _sleepEjectTimer = 0;
         }
+        if (_stuckKeyTimer)
+        {
+            pWorkLoop->removeEventSource(_stuckKeyTimer);
+            _stuckKeyTimer->release();
+            _stuckKeyTimer = 0;
+        }
         if (_macroTimer)
         {
             pWorkLoop->removeEventSource(_macroTimer);
@@ -1146,14 +1167,21 @@ PS2InterruptResult ApplePS2Keyboard::interruptOccurred(UInt8 data)   // PS2Inter
         unsigned keyCodeRaw =  (extended << 8) | (data & ~kSC_UpBit);
         if (!(_PS2flags[keyCodeRaw] & kBreaklessKey))
         {
+            uint64_t make_abs, make_ns;
+            clock_get_uptime(&make_abs);
+            absolutetime_to_nanoseconds(make_abs, &make_ns);
             if (!(data & kSC_UpBit))
             {
+                _keyLastMakeNs[keyCodeRaw] = make_ns;
+                if (_stuckKeyTimer)
+                    setTimerTimeout(_stuckKeyTimer, _stuckKeyTimeoutNs);
                 if (KBV_IS_KEYDOWN(keyCodeRaw))
                     return kPS2IR_packetBuffering;
                 KBV_KEYDOWN(keyCodeRaw);
             }
             else
             {
+                _keyLastMakeNs[keyCodeRaw] = 0;
                 KBV_KEYUP(keyCodeRaw);
             }
         }
@@ -1300,6 +1328,56 @@ void ApplePS2Keyboard::onMacroTimer()
         if (now_ns-prev > _macroMaxTime)
             dispatchInvertBuffer();
     }
+}
+
+void ApplePS2Keyboard::onStuckKeyTimer()
+{
+    // Some keyboards occasionally fail to send the break code for a key,
+    // leaving the HID system with a permanently held key. While a key is
+    // physically held the keyboard keeps sending typematic make codes, so
+    // synthesize a release when no make code has arrived for a while.
+    uint64_t now_abs, now_ns;
+    clock_get_uptime(&now_abs);
+    absolutetime_to_nanoseconds(now_abs, &now_ns);
+
+    uint64_t next = 0;
+    for (unsigned scanCode = 0; scanCode < KBV_NUM_KEYCODES; scanCode++)
+    {
+        if (KBV_IS_KEYDOWN(scanCode) && !(_PS2flags[scanCode] & kBreaklessKey))
+        {
+            if (_PS2flags[scanCode] >> 8)
+                continue; // modifiers are legitimately held without typematic
+            uint64_t last = _keyLastMakeNs[scanCode];
+            if (!last)
+                continue;
+            if (now_ns >= last && (now_ns - last) >= _stuckKeyTimeoutNs)
+            {
+                IOLog("%s: releasing stuck key %x\n", getName(), scanCode);
+                UInt8 packet[kPacketLength];
+                bzero(packet, sizeof(packet));
+                packet[0] = scanCode < KBV_NUM_SCANCODES ? 1 : 2;
+                packet[1] = (scanCode & 0xff) | kSC_UpBit;
+                clock_get_uptime((uint64_t*)(&packet[kPacketTimeOffset]));
+                KBV_KEYUP(scanCode);
+                _keyLastMakeNs[scanCode] = 0;
+                dispatchKeyboardEventWithPacket(packet);
+            }
+            else if (now_ns < last)
+            {
+                if (!next || _stuckKeyTimeoutNs < next)
+                    next = _stuckKeyTimeoutNs;
+            }
+            else
+            {
+                uint64_t rem = (last + _stuckKeyTimeoutNs) - now_ns;
+                if (!next || rem < next)
+                    next = rem;
+            }
+        }
+    }
+
+    if (next)
+        setTimerTimeout(_stuckKeyTimer, next + 10000000ULL);
 }
 
 void ApplePS2Keyboard::dispatchInvertBuffer()
@@ -1920,6 +1998,13 @@ void ApplePS2Keyboard::setKeyboardEnable(bool enable)
     // It is safe to issue this request from the interrupt/completion context.
     //
 
+    if (!enable)
+    {
+        if (_stuckKeyTimer)
+            cancelTimer(_stuckKeyTimer);
+        bzero(_keyLastMakeNs, sizeof(_keyLastMakeNs));
+    }
+
     // (keyboard enable/disable command)
     TPS2Request<2> request;
     request.commands[0].command = kPS2C_WriteDataPort;
@@ -2213,6 +2298,9 @@ void ApplePS2Keyboard::initKeyboard()
     // Reset the keyboard to its default state.
     //
 
+    if (_stuckKeyTimer)
+        cancelTimer(_stuckKeyTimer);
+
     TPS2Request<2> request;
     request.commands[0].command = kPS2C_WriteDataPort;
     request.commands[0].inOrOut = kDP_SetDefaults;
@@ -2221,6 +2309,22 @@ void ApplePS2Keyboard::initKeyboard()
     request.commandsCount = 2;
     assert(request.commandsCount <= countof(request.commands));
     _device->submitRequestAndBlock(&request);
+
+    // Use a short typematic delay so the stuck-key watchdog can release a
+    // missed break code quickly while still seeing hardware repeats on held keys.
+    TPS2Request<4> typematic;
+    typematic.commands[0].command = kPS2C_WriteDataPort;
+    typematic.commands[0].inOrOut = kDP_SetKeyboardTypematic;
+    typematic.commands[1].command = kPS2C_ReadDataPortAndCompare;
+    typematic.commands[1].inOrOut = kSC_Acknowledge;
+    typematic.commands[2].command = kPS2C_WriteDataPort;
+    typematic.commands[2].inOrOut = 0x00; // 250 ms delay, 30 cps
+    typematic.commands[3].command = kPS2C_ReadDataPortAndCompare;
+    typematic.commands[3].inOrOut = kSC_Acknowledge;
+    typematic.commandsCount = 4;
+    assert(typematic.commandsCount <= countof(typematic.commands));
+    _device->submitRequestAndBlock(&typematic);
+    _stuckKeyTimeoutNs = (4 == typematic.commandsCount) ? 400000000ULL : 1000000000ULL;
     
     // look for any keys that are down (just in case the reset happened with keys down)
     // for each key that is down, dispatch a key up for it
@@ -2237,6 +2341,7 @@ void ApplePS2Keyboard::initKeyboard()
     
     // start out with all keys up
     bzero(_keyBitVector, sizeof(_keyBitVector));
+    bzero(_keyLastMakeNs, sizeof(_keyLastMakeNs));
     _PS2modifierState = 0;
     
     //
